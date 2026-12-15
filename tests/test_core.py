@@ -2258,5 +2258,207 @@ class TestInstrument(_CoreFileCase):
         )
 
 
+#: Strip rows of a 4660-row frame holding three 1536-row planes.
+_THREE_STRIPS = (
+    {"row_start": 0, "row_stop": 1536},
+    {"row_start": 1562, "row_stop": 3098},
+    {"row_start": 3124, "row_stop": 4660},
+)
+
+
+def _layout_doc(**overrides: Any) -> Dict[str, Any]:
+    """A minimal three-plane tiff_stack document with a frame layout.
+
+    Parameters
+    ----------
+    **overrides : Any
+        Top-level keys to replace.
+
+    Returns
+    -------
+    dict
+        The document.
+    """
+    blob: Dict[str, Any] = {
+        "raw_format": "tiff_stack",
+        "planes": [{"plane_index": i} for i in range(3)],
+        "frame_layout": {
+            "frame_height": 4660,
+            "frame_width": 512,
+            "strips": [dict(s) for s in _THREE_STRIPS],
+        },
+    }
+    blob.update(overrides)
+    return blob
+
+
+class TestFrameLayout(_CoreFileCase):
+    """A minimal document may place several planes in one raw frame."""
+
+    def layout(self, blob: Dict[str, Any]) -> Optional[core.FrameLayout]:
+        """Load ``blob`` as a minimal document and read its layout.
+
+        Parameters
+        ----------
+        blob : dict
+            Minimal document.
+
+        Returns
+        -------
+        FrameLayout or None
+            The layout read.
+        """
+        return self.load(io.MINIMAL_CORE_FILE, blob).get_frame_layout()
+
+    def assert_rejected(self, blob: Dict[str, Any], fragment: str) -> None:
+        """Assert reading the layout raises an error naming ``fragment``.
+
+        Parameters
+        ----------
+        blob : dict
+            Minimal document.
+        fragment : str
+            Text the error must contain.
+        """
+        with self.assertRaises(ValueError) as ctx:
+            self.layout(blob)
+        self.assertIn(fragment, str(ctx.exception))
+
+    def test_aind_documents_state_no_layout(self) -> None:
+        """v1 and v2 documents never carry a layout."""
+        for version in (io.SCHEMA_V1, io.SCHEMA_V2):
+            with self.subTest(version=version):
+                built = _direct(version, {"frame_layout": {}})
+                self.assertIsNone(built.get_frame_layout())
+
+    def test_absent_layout_is_none(self) -> None:
+        """A document without a layout keeps whole frames."""
+        self.assertIsNone(self.layout({"raw_format": "tiff_stack"}))
+        self.assertIsNone(self.layout(_layout_doc(frame_layout=None)))
+
+    def test_strips_follow_plane_order(self) -> None:
+        """Each plane takes the strip at its position by default."""
+        layout = self.layout(_layout_doc())
+        self.assertEqual(
+            (layout.frame_height, layout.frame_width), (4660, 512)
+        )
+        self.assertEqual(
+            [(s.fov_id, s.row_start, s.row_stop) for s in layout.strips],
+            [
+                ("plane_0", 0, 1536),
+                ("plane_1", 1562, 3098),
+                ("plane_2", 3124, 4660),
+            ],
+        )
+        self.assertEqual({s.height for s in layout.strips}, {1536})
+
+    def test_strips_pair_with_fov_ids(self) -> None:
+        """Strips are ordered by plane index and named by the fov ids."""
+        planes = [
+            {"plane_index": 2, "structure": "VISl", "strip": 0},
+            {"plane_index": 0, "structure": "VISp", "strip": 2},
+            {"plane_index": 1, "structure": "VISp", "strip": 1},
+        ]
+        loaded = self.load(io.MINIMAL_CORE_FILE, _layout_doc(planes=planes))
+        layout = loaded.get_frame_layout()
+        self.assertEqual(
+            tuple(s.fov_id for s in layout.strips), loaded.get_fov_ids()
+        )
+        self.assertEqual(
+            [(s.fov_id, s.row_start) for s in layout.strips],
+            [("VISp_0", 3124), ("VISp_1", 1562), ("VISl_2", 0)],
+        )
+
+    def test_single_plane_layout_crops(self) -> None:
+        """One strip crops the frame for a single plane."""
+        blob = _layout_doc(planes=[{"height": 1536, "width": 512}])
+        blob["frame_layout"]["strips"] = [dict(_THREE_STRIPS[1])]
+        (strip,) = self.layout(blob).strips
+        self.assertEqual((strip.fov_id, strip.row_start), ("plane_0", 1562))
+
+    def test_only_tiff_stack_documents_state_a_layout(self) -> None:
+        """A layout the mesoscope route would ignore fails loudly."""
+        self.assert_rejected(
+            _layout_doc(raw_format="mesoscope_aind"), "frame_layout"
+        )
+
+    def test_layout_shape_is_checked(self) -> None:
+        """The block and each strip carry exactly their keys."""
+        missing_width = _layout_doc()
+        del missing_width["frame_layout"]["frame_width"]
+        typo = _layout_doc()
+        typo["frame_layout"]["strips"][0]["row_end"] = 1
+        cases = (
+            (_layout_doc(frame_layout=[1]), "must be an object"),
+            (missing_width, "frame_width"),
+            (typo, "row_end"),
+        )
+        for blob, fragment in cases:
+            with self.subTest(fragment=fragment):
+                self.assert_rejected(blob, fragment)
+
+    def test_dimensions_are_positive_integers(self) -> None:
+        """Strings, booleans, fractions and zero are refused."""
+        for value in ("4660", True, 4660.0, 0):
+            blob = _layout_doc()
+            blob["frame_layout"]["frame_height"] = value
+            with self.subTest(value=value):
+                self.assert_rejected(blob, "frame_height")
+
+    def test_strips_must_be_a_non_empty_list(self) -> None:
+        """A layout with no strips places no plane."""
+        for strips in ([], {"row_start": 0}):
+            blob = _layout_doc()
+            blob["frame_layout"]["strips"] = strips
+            with self.subTest(strips=strips):
+                self.assert_rejected(blob, "non-empty list")
+
+    def test_strips_lie_inside_the_frame(self) -> None:
+        """A strip must be non-empty and end within the frame."""
+        for rows in ((0, 4661), (100, 100), (-1, 10)):
+            blob = _layout_doc()
+            blob["frame_layout"]["strips"][0] = {
+                "row_start": rows[0],
+                "row_stop": rows[1],
+            }
+            with self.subTest(rows=rows):
+                self.assert_rejected(blob, "strip 0")
+
+    def test_strips_do_not_overlap(self) -> None:
+        """Two planes cannot share rows."""
+        blob = _layout_doc()
+        blob["frame_layout"]["strips"][2] = {
+            "row_start": 3000,
+            "row_stop": 3200,
+        }
+        self.assert_rejected(blob, "overlap")
+
+    def test_each_plane_takes_one_strip(self) -> None:
+        """Plane and strip counts match, and no strip is used twice."""
+        repeated = [{"plane_index": i, "strip": 0} for i in range(3)]
+        cases = (
+            (_layout_doc(planes=[{}, {}]), "2 planes"),
+            (_layout_doc(planes=repeated), "exactly once"),
+            (_layout_doc(planes=[{"strip": "1"}, {}, {}]), "plane 0 strip"),
+        )
+        for blob, fragment in cases:
+            with self.subTest(fragment=fragment):
+                self.assert_rejected(blob, fragment)
+
+    def test_plane_indices_are_unique(self) -> None:
+        """Two planes with one index cannot be told apart."""
+        planes = [{"plane_index": 0}, {"plane_index": 0}, {"plane_index": 1}]
+        self.assert_rejected(_layout_doc(planes=planes), "plane_index")
+
+    def test_stated_plane_size_matches_its_strip(self) -> None:
+        """A stated height or width that disagrees with the strip raises."""
+        matching = [{"height": 1536, "width": 512} for _ in range(3)]
+        self.assertIsNotNone(self.layout(_layout_doc(planes=matching)))
+        for key, value in (("height", 512), ("width", 1536)):
+            planes = [{}, {key: value}, {}]
+            with self.subTest(key=key):
+                self.assert_rejected(_layout_doc(planes=planes), key)
+
+
 if __name__ == "__main__":
     unittest.main()
