@@ -9,7 +9,9 @@ from aind_pophys_metadata.core import (
     RAW_FORMAT_TIFF_STACK,
     RAW_FORMATS,
     CoreMetadata,
+    FrameLayout,
     NwbRequirements,
+    PlaneStrip,
 )
 from aind_pophys_metadata.io import (
     DATA_DESCRIPTION_FILE,
@@ -79,10 +81,12 @@ __all__ = [
     # core
     "CoreMetadata",
     "DEFAULT_LENGTH_UNIT",
+    "FrameLayout",
     "NWB_OPTIONAL_FIELDS",
     "NWB_REQUIRED_FIELDS",
     "PIPELINE_REQUIRED_FIELDS",
     "NwbRequirements",
+    "PlaneStrip",
     "RAW_FORMATS",
     "RAW_FORMAT_MESOSCOPE",
     "RAW_FORMAT_TIFF_STACK",

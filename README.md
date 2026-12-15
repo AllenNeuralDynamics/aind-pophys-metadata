@@ -31,6 +31,7 @@ Shared `aind-data-schema` metadata reads and `Processing` / `QualityControl` out
       `photostim`, `reference` and `label`
     - raw_format — `tiff_stack` or `mesoscope_aind`
     - instrument — the microscope's name, manufacturer and description
+    - frame_layout — the rows of each raw frame that hold each plane, when one frame holds several
 
 - **`io`** — filesystem, paths, and JSON only: finds metadata files in an input directory, detects
   the schema version from the filename, reads raw dicts.
@@ -125,6 +126,28 @@ in the NWB file and defaults to `stimulus_name`. Epochs are checked when read: a
 photostim and reference, a reference epoch without a `tiff_stem`, a shared `tiff_stem`, or a `tiff_stack`
 document with no reference epoch raises. The `instrument` block is optional, and its `name` defaults to
 `instrument_id`.
+
+When each raw frame holds several planes stacked as strips of rows, as in a multi-ROI ScanImage
+recording saved without its header, an optional `frame_layout` block says where each plane sits:
+
+```json
+"frame_layout": {
+  "frame_height": 4660,
+  "frame_width": 512,
+  "strips": [
+    {"row_start": 0, "row_stop": 1536},
+    {"row_start": 1562, "row_stop": 3098},
+    {"row_start": 3124, "row_stop": 4660}
+  ]
+}
+```
+
+Rows are zero-based, `row_stop` is exclusive, and rows between strips (scanner flyback) belong to no
+plane. Each plane takes the strip at its position in `planes`, or the one its `strip` index names.
+`CoreMetadata.get_frame_layout()` returns the strips paired with the plane ids, and raises when the
+block applies to a `raw_format` other than `tiff_stack`, a strip falls outside the frame or overlaps
+another, the plane and strip counts differ, or a plane's stated `height` or `width` disagrees with its
+strip. Without the block every frame is one plane.
 
 For v1 and v2 documents these values are derived from AIND conventions: the instrument id names the
 rig (`Bergamo` gives `tiff_stack`, `MESO` gives `mesoscope_aind`), the stimulus names mark the

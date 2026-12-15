@@ -1090,6 +1090,360 @@ def _with_minimal_epoch_annotations(
 
 
 # ---------------------------------------------------------------------------
+# Frame layout
+# ---------------------------------------------------------------------------
+
+#: Keys a minimal ``frame_layout`` must carry; anything else is rejected.
+_FRAME_LAYOUT_KEYS = frozenset({"frame_height", "frame_width", "strips"})
+#: Keys each ``frame_layout`` strip must carry; anything else is rejected.
+_STRIP_KEYS = frozenset({"row_start", "row_stop"})
+
+
+@dataclass(frozen=True)
+class PlaneStrip:
+    """The rows of every raw frame that hold one plane.
+
+    Attributes
+    ----------
+    fov_id : str
+        Canonical id of the plane.
+    row_start : int
+        First row of the plane, inclusive.
+    row_stop : int
+        Row after the plane's last row, exclusive.
+    """
+
+    fov_id: str
+    row_start: int
+    row_stop: int
+
+    @property
+    def height(self) -> int:
+        """Number of rows the plane spans."""
+        return self.row_stop - self.row_start
+
+
+@dataclass(frozen=True)
+class FrameLayout:
+    """Where each plane sits in a raw frame that holds several planes.
+
+    Attributes
+    ----------
+    frame_height : int
+        Rows in one raw frame, gaps between strips included.
+    frame_width : int
+        Columns in one raw frame; every plane spans all of them.
+    strips : tuple of PlaneStrip
+        One strip per plane, in the order of
+        :meth:`CoreMetadata.get_fov_ids`.
+    """
+
+    frame_height: int
+    frame_width: int
+    strips: Tuple[PlaneStrip, ...]
+
+
+def _check_keys(
+    node: Any, allowed: frozenset, where: str, path: Path
+) -> None:
+    """Reject a layout node that is not a dict or has the wrong keys.
+
+    Parameters
+    ----------
+    node : Any
+        Raw node from the document.
+    allowed : frozenset
+        Keys the node must carry, and the only ones it may.
+    where : str
+        Name of the node, used in errors.
+    path : Path
+        Core file, named in errors.
+
+    Raises
+    ------
+    ValueError
+        If ``node`` is not a dict, or has unknown or missing keys.
+    """
+    if not isinstance(node, dict):
+        raise ValueError(f"{where} in {path.name} must be an object.")
+    unknown = sorted(set(node) - allowed)
+    missing = sorted(allowed - set(node))
+    if unknown or missing:
+        raise ValueError(
+            f"{where} in {path.name} has unknown keys {unknown} and missing "
+            f"keys {missing}; its keys are {sorted(allowed)}."
+        )
+
+
+def _layout_int(value: Any, where: str, path: Path, minimum: int) -> int:
+    """Read an integer layout value of at least ``minimum``.
+
+    Rows are positions, so unlike other numeric fields a string or a
+    fraction is refused rather than coerced.
+
+    Parameters
+    ----------
+    value : Any
+        Raw value.
+    where : str
+        Name of the value, used in errors.
+    path : Path
+        Core file, named in errors.
+    minimum : int
+        Smallest allowed value.
+
+    Returns
+    -------
+    int
+        The value.
+
+    Raises
+    ------
+    ValueError
+        If ``value`` is not an integer of at least ``minimum``.
+    """
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or value < minimum
+    ):
+        raise ValueError(
+            f"{where} in {path.name} must be an integer of at least "
+            f"{minimum}, got {value!r}."
+        )
+    return value
+
+
+def _strip_rows(
+    strip: Any, index: int, frame_height: int, path: Path
+) -> Tuple[int, int]:
+    """Read one ``frame_layout`` strip's row range.
+
+    Parameters
+    ----------
+    strip : Any
+        Raw strip node.
+    index : int
+        Position of the strip in ``strips``, used in errors.
+    frame_height : int
+        Rows in one raw frame.
+    path : Path
+        Core file, named in errors.
+
+    Returns
+    -------
+    tuple of (int, int)
+        ``(row_start, row_stop)``.
+
+    Raises
+    ------
+    ValueError
+        If the strip has the wrong keys or its rows fall outside the frame.
+    """
+    where = f"frame_layout strip {index}"
+    _check_keys(strip, _STRIP_KEYS, where, path)
+    start = _layout_int(strip["row_start"], f"{where} row_start", path, 0)
+    stop = _layout_int(strip["row_stop"], f"{where} row_stop", path, 1)
+    if not start < stop <= frame_height:
+        raise ValueError(
+            f"{where} in {path.name} spans rows {start} to {stop}; it needs "
+            f"row_start < row_stop <= frame_height ({frame_height})."
+        )
+    return start, stop
+
+
+def _check_no_overlap(rows: List[Tuple[int, int]], path: Path) -> None:
+    """Reject strips that share rows.
+
+    Parameters
+    ----------
+    rows : list of (int, int)
+        ``(row_start, row_stop)`` per strip.
+    path : Path
+        Core file, named in errors.
+
+    Raises
+    ------
+    ValueError
+        If two strips overlap.
+    """
+    ordered = sorted(rows)
+    for (start_a, stop_a), (start_b, stop_b) in zip(ordered, ordered[1:]):
+        if start_b < stop_a:
+            raise ValueError(
+                f"frame_layout strips in {path.name} overlap: rows "
+                f"{start_a} to {stop_a} and {start_b} to {stop_b}."
+            )
+
+
+def _layout_rows(
+    layout: Any, path: Path
+) -> Tuple[int, int, List[Tuple[int, int]]]:
+    """Validate a minimal ``frame_layout`` block.
+
+    Parameters
+    ----------
+    layout : Any
+        Raw ``frame_layout`` node.
+    path : Path
+        Core file, named in errors.
+
+    Returns
+    -------
+    tuple
+        ``(frame_height, frame_width, rows)``, with ``rows`` one
+        ``(row_start, row_stop)`` per strip in document order.
+
+    Raises
+    ------
+    ValueError
+        If the block has the wrong keys, a dimension is not a positive
+        integer, ``strips`` is empty, or a strip is out of bounds or overlaps
+        another.
+    """
+    _check_keys(layout, _FRAME_LAYOUT_KEYS, "frame_layout", path)
+    height = _layout_int(
+        layout["frame_height"], "frame_layout frame_height", path, 1
+    )
+    width = _layout_int(
+        layout["frame_width"], "frame_layout frame_width", path, 1
+    )
+    strips = layout["strips"]
+    if not isinstance(strips, list) or not strips:
+        raise ValueError(
+            f"frame_layout strips in {path.name} must be a non-empty list."
+        )
+    rows = [
+        _strip_rows(strip, index, height, path)
+        for index, strip in enumerate(strips)
+    ]
+    _check_no_overlap(rows, path)
+    return height, width, rows
+
+
+def _plane_strip_indices(
+    planes: List[dict], n_strips: int, path: Path
+) -> List[int]:
+    """Each plane's strip index, in document order.
+
+    A plane without a ``strip`` key takes the strip at its own position.
+
+    Parameters
+    ----------
+    planes : list of dict
+        Raw ``planes`` entries.
+    n_strips : int
+        Number of strips in the layout.
+    path : Path
+        Core file, named in errors.
+
+    Returns
+    -------
+    list of int
+        Strip index per plane.
+
+    Raises
+    ------
+    ValueError
+        If the plane and strip counts differ, or the indices do not name
+        every strip exactly once.
+    """
+    if len(planes) != n_strips:
+        raise ValueError(
+            f"{path.name} lists {len(planes)} planes but its frame_layout "
+            f"has {n_strips} strips; each plane needs one strip."
+        )
+    indices = [
+        _layout_int(
+            plane.get("strip", position), f"plane {position} strip", path, 0
+        )
+        for position, plane in enumerate(planes)
+    ]
+    if sorted(indices) != list(range(n_strips)):
+        raise ValueError(
+            f"Plane strip indices {indices} in {path.name} must name each of "
+            f"the {n_strips} frame_layout strips exactly once."
+        )
+    return indices
+
+
+def _check_plane_shape(
+    record: Dict[str, Any], rows: Tuple[int, int], width: int, path: Path
+) -> None:
+    """Reject a plane whose stated size disagrees with its strip.
+
+    Parameters
+    ----------
+    record : dict
+        The plane's record from :func:`_plane_records_minimal`.
+    rows : tuple of (int, int)
+        The plane's ``(row_start, row_stop)``.
+    width : int
+        Columns in one raw frame.
+    path : Path
+        Core file, named in errors.
+
+    Raises
+    ------
+    ValueError
+        If the plane states a height or width its strip does not have.
+    """
+    expected = {"height": rows[1] - rows[0], "width": width}
+    for key, value in expected.items():
+        stated = record[key]
+        if stated is not None and stated != value:
+            raise ValueError(
+                f"Plane {record['plane_index']} in {path.name} states "
+                f"{key} {stated} but its frame_layout strip gives {value}."
+            )
+
+
+def _frame_layout_minimal(blob: dict, path: Path) -> Optional[FrameLayout]:
+    """The frame layout a minimal ``metadata.json`` states.
+
+    Parameters
+    ----------
+    blob : dict
+        Raw ``metadata.json`` dict.
+    path : Path
+        Core file, named in errors.
+
+    Returns
+    -------
+    FrameLayout or None
+        The validated layout, or ``None`` when the document states none.
+
+    Raises
+    ------
+    ValueError
+        If the layout is invalid, does not give each plane one strip, two
+        planes share a ``plane_index``, or a plane's stated size disagrees
+        with its strip.
+    """
+    if blob.get("frame_layout") is None:
+        return None
+    height, width, rows = _layout_rows(blob["frame_layout"], path)
+    planes = blob.get("planes") or []
+    indices = _plane_strip_indices(planes, len(rows), path)
+    records = _plane_records_minimal(blob)
+    plane_indices = [r["plane_index"] for r in records]
+    if len(set(plane_indices)) != len(plane_indices):
+        raise ValueError(
+            f"Planes in {path.name} share plane_index values "
+            f"{plane_indices}; a frame_layout needs one plane per strip."
+        )
+    for record, index in zip(records, indices):
+        _check_plane_shape(record, rows[index], width, path)
+    order = sorted(range(len(records)), key=lambda p: plane_indices[p])
+    fov_ids = build_fov_ids(_pairs_from_records(records))
+    strips = tuple(
+        PlaneStrip(fov_id, *rows[indices[position]])
+        for fov_id, position in zip(fov_ids, order)
+    )
+    return FrameLayout(frame_height=height, frame_width=width, strips=strips)
+
+
+# ---------------------------------------------------------------------------
 # Session and subject fields
 # ---------------------------------------------------------------------------
 
@@ -1531,6 +1885,38 @@ class CoreMetadata:
                 f"states one of {RAW_FORMATS}."
             )
         return value
+
+    def get_frame_layout(self) -> Optional[FrameLayout]:
+        """Where each plane sits in a raw frame that holds several planes.
+
+        Only a minimal ``tiff_stack`` document states a layout: its
+        ``frame_layout`` block gives the frame size and each strip's rows,
+        and each plane names its strip with ``strip``, defaulting to its
+        position in ``planes``.
+
+        Returns
+        -------
+        FrameLayout or None
+            The validated layout, or ``None`` when none is stated.
+
+        Raises
+        ------
+        ValueError
+            If the layout is invalid, does not give each plane exactly one
+            strip, disagrees with a plane's stated size, or is stated in a
+            document whose raw format is not ``tiff_stack``.
+        """
+        if self.version is not SchemaVersion.MINIMAL:
+            return None
+        layout = _frame_layout_minimal(self.core_raw, self.core_path)
+        if layout is not None and (
+            self.get_raw_format() != RAW_FORMAT_TIFF_STACK
+        ):
+            raise ValueError(
+                f"{self.core_path.name} states a frame_layout, which applies "
+                f"only to raw_format {RAW_FORMAT_TIFF_STACK!r}."
+            )
+        return layout
 
     def get_instrument(self) -> Dict[str, Optional[str]]:
         """The microscope's name, manufacturer and description.
