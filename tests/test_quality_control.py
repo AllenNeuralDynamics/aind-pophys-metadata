@@ -71,7 +71,7 @@ class TestQualityControl(unittest.TestCase):
     def test_build_quality_control_grouping(self) -> None:
         """The wrapper sets the standard default grouping."""
         doc = qc.build_quality_control([self._metric()])
-        self.assertEqual(doc.default_grouping, qc.DEFAULT_GROUPING)
+        self.assertEqual(doc.default_grouping, ["type", "evaluation"])
         self.assertEqual(len(doc.metrics), 1)
 
     def test_write_quality_control_json(self) -> None:

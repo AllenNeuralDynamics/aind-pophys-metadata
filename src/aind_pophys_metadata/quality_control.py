@@ -17,9 +17,9 @@ from aind_qcportal_schema.metric_value import DropdownMetric
 
 QUALITY_CONTROL_JSON = "quality_control.json"
 
-# Group metrics by their ``evaluation`` tag value so the aggregator and every
-# capsule agree on the grouping key.
-DEFAULT_GROUPING: List[str] = ["evaluation"]
+# Group metrics by their ``type`` tag, then by their ``evaluation`` tag. Every
+# step writes this grouping so the merged quality_control.json keeps the order.
+DEFAULT_GROUPING: List[str] = ["type", "evaluation"]
 
 SEATTLE_TZ = pytz.timezone("America/Los_Angeles")
 
